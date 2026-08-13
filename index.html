@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>福祉用具 営業ステージ管理</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{--navy:#1F4E79;--blue:#4472C4;--line:#D6DCE4;--bg:#F5F7FA;--ink:#222;--mut:#7A869A;}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Segoe UI","Hiragino Kaku Gothic ProN","Yu Gothic UI",Meiryo,sans-serif;color:var(--ink);background:var(--bg);font-size:13px}
+header{background:var(--navy);color:#fff;padding:10px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;position:sticky;top:0;z-index:20}
+header h1{font-size:16px;margin:0;font-weight:700}
+nav{display:flex;gap:4px;flex-wrap:wrap}
+nav button{background:transparent;color:#cfe0f5;border:0;padding:7px 13px;border-radius:6px 6px 0 0;cursor:pointer;font-size:13px;font-weight:600}
+nav button.active{background:var(--bg);color:var(--navy)}
+nav button:hover:not(.active){background:#2c5e8f;color:#fff}
+.wrap{padding:14px 16px 60px}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+button.btn{background:var(--blue);color:#fff;border:0;padding:7px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px}
+button.btn:hover{background:#365aa5}
+button.btn.ghost{background:#fff;color:var(--navy);border:1px solid var(--line)}
+button.btn.warn{background:#C0504D}
+select,input{font-family:inherit;font-size:12px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.tablewrap{overflow:auto;max-height:70vh;border:1px solid var(--line);border-radius:8px;background:#fff}
+table{border-collapse:separate;border-spacing:0;width:100%;white-space:nowrap}
+th,td{border-bottom:1px solid #eef1f5;border-right:1px solid #eef1f5;padding:5px 7px;text-align:left}
+thead th{position:sticky;top:0;background:var(--navy);color:#fff;font-weight:600;z-index:2;font-size:12px}
+tbody tr:nth-child(even){background:#fafbfd}
+tbody tr.stall{background:#fdeceb!important}
+td.num,th.num{text-align:center}
+td input,td select{width:100%;border:1px solid transparent;background:transparent}
+td input:focus,td select:focus{border:1px solid var(--blue);background:#fff}
+td input.w60{width:56px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpi .lab{color:var(--mut);font-size:12px;margin-bottom:4px}
+.kpi .val{font-size:26px;font-weight:800;color:var(--navy)}
+.sticky-col{position:sticky;left:0;background:#fff;z-index:1}
+.hint{color:var(--mut);font-size:12px;margin:2px 0 10px}
+.gridcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+.stagecard{border-left:8px solid #ccc;border-radius:8px;background:#fff;border:1px solid var(--line);padding:10px 12px}
+.stagecard h4{margin:0 0 4px;font-size:14px}
+.stagecard .meta{font-size:12px;color:#555;line-height:1.5}
+.badge{font-size:11px;background:#eef3fb;color:var(--navy);padding:1px 7px;border-radius:9px;margin-left:6px}
+.tag{font-size:11px;color:var(--mut)}
+canvas{max-width:100%}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:8px 16px;border-radius:20px;opacity:0;transition:.3s;font-size:12px;z-index:50}
+.toast.show{opacity:.92}
+label.inl{font-size:12px;color:#444;display:flex;align-items:center;gap:5px}
+#loading{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;z-index:80}
+.spin{width:34px;height:34px;border:4px solid #d6dee9;border-top-color:var(--blue);border-radius:50%;animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.dot{width:8px;height:8px;border-radius:50%;background:#7bd88f;display:inline-block;margin-right:5px}
+.dot.off{background:#e2a03f}
+</style>
+</head>
+<body>
+<div id="loading"><div class="spin"></div><div style="color:#7A869A">データを読み込み中…</div></div>
+<header>
+  <h1>福祉用具 営業ステージ管理</h1>
+  <nav id="nav"></nav>
+  <span style="flex:1"></span>
+  <button class="btn ghost" onclick="reload()">↻ 更新</button>
+  <span id="savestate" style="font-size:11px;color:#bcd3ee"></span>
+</header>
+<div class="wrap" id="view"></div>
+<div class="toast" id="toast"></div>
+<script>
+const DATA = {"months": ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"], "stageDefs": [{"no": 0, "name": "未接触", "label": "0. 未接触", "color": "#FCE4D6", "state": "自社・自分の存在をまだ知らない。名前も顔も一致していない。", "criteria": "名刺交換・訪問実績が一度もない。事業所リストに登録のみ。", "next": "1. 接点", "bottleneck": "訪問対象の居宅が特定できていない／初回接触のきっかけがなくアポに至らない。", "action": "エリア内居宅のリスト化、飛び込み・電話でのアポ取得、会社案内・名刺など挨拶ツール準備。"}, {"no": 1, "name": "接点", "label": "1. 接点", "color": "#FCE4D6", "state": "名刺交換は済み顔と名前は一致したが業務接点はない。", "criteria": "名刺交換または初回挨拶が完了している。", "next": "2. 認知", "bottleneck": "一度会っただけで記憶に残らず『その他大勢の営業』に埋もれる。次の訪問理由がない。", "action": "定期挨拶訪問、チラシ・パンフ配布、新商品・制度情報など再訪の口実づくり。"}, {"no": 2, "name": "認知", "label": "2. 認知", "color": "#FCE4D6", "state": "『福祉用具の◯◯さん』として認識され、用件があれば思い出す。", "criteria": "会社名・担当名を認識し雑談程度には応じてくれる。", "next": "3. 関心", "bottleneck": "認識はあるが必要性を感じていない。既存業者で足り差別化が伝わっていない。", "action": "対応スピード・品揃え・専門性など自社の強みを事例つきで訴求。デモ機貸出の案内。"}, {"no": 3, "name": "関心", "label": "3. 関心", "color": "#DDEBF7", "state": "自社サービスに興味を持ち話を聞いてくれる。質問が出始める。", "criteria": "商品・制度・対応について質問される、資料を受け取ってくれる。", "next": "4. 関係構築", "bottleneck": "興味段階で止まり相談につながらない。実務課題を掴めていない。", "action": "困りごとヒアリング、勉強会・デモの提案、役立つ情報の継続提供。"}, {"no": 4, "name": "関係構築", "label": "4. 関係構築", "color": "#DDEBF7", "state": "気軽に話せる関係。雑談や相談の下地ができている。", "criteria": "雑談・世間話ができ訪問を歓迎される。連絡先を交換している。", "next": "5. 相談", "bottleneck": "関係は良好だが具体的な相談・依頼が来ない。相談テーマが見えていない。", "action": "制度改正・新商品・他事例など相談のきっかけ提供、連絡ルートの明確化。"}, {"no": 5, "name": "相談", "label": "5. 相談", "color": "#DDEBF7", "state": "用具選定や利用者対応について相談してくれる。", "criteria": "商品選定・住宅改修・制度について相談を受ける。", "next": "6. 初回依頼", "bottleneck": "相談止まりで正式依頼に至らない。提案がケアプランに反映されない。", "action": "迅速・的確な提案でクロージング。デモ機手配・見積提示・利用者宅同行の提案。"}, {"no": 6, "name": "初回依頼", "label": "6. 初回依頼", "color": "#E2EFDA", "state": "初めて正式に用具貸与を依頼してくれた。", "criteria": "初回の貸与契約・納品が成立している。", "next": "7. 信頼", "bottleneck": "一度きりで継続依頼につながらない。対応品質が伝わらず信頼が定着しない。", "action": "納品後フォロー・モニタリング報告で満足度を可視化し次の依頼につなげる。"}, {"no": 7, "name": "信頼", "label": "7. 信頼", "color": "#E2EFDA", "state": "対応品質を信頼し繰り返し依頼してくれる。", "criteria": "複数回の依頼実績があり対応への評価が高い。", "next": "8. 優先依頼", "bottleneck": "依頼はあるが『数ある業者の1つ』で第一想起ではない。他社と併用。", "action": "対応範囲拡大・困った時の駆け込み対応で『まず相談する相手』になる。"}, {"no": 8, "name": "優先依頼", "label": "8. 優先依頼", "color": "#E2EFDA", "state": "用具の相談・依頼はまず自社へ。第一想起の存在。", "criteria": "新規案件の多くを優先的に相談・依頼される。", "next": "9. パートナー", "bottleneck": "依頼は独占的だが紹介・情報連携まで広がらない。個人の信頼にとどまる。", "action": "他ケアマネ・多職種への紹介依頼、勉強会開催、事業所全体との関係構築。"}, {"no": 9, "name": "パートナー", "label": "9. パートナー", "color": "#E2EFDA", "state": "事業運営のパートナー。紹介・共同勉強会など協働関係にある。", "criteria": "新規紹介・他事業所紹介・共同企画などの協働実績がある。", "next": "（最上位／関係維持）", "bottleneck": "現状維持による関係の陳腐化、担当者依存・担当変更で関係が途切れるリスク。", "action": "定期的な価値提供の継続、複数担当での関係維持、事業所トップとの関係維持。"}], "stageColors": {"0. 未接触": "#FCE4D6", "1. 接点": "#FCE4D6", "2. 認知": "#FCE4D6", "3. 関心": "#DDEBF7", "4. 関係構築": "#DDEBF7", "5. 相談": "#DDEBF7", "6. 初回依頼": "#E2EFDA", "7. 信頼": "#E2EFDA", "8. 優先依頼": "#E2EFDA", "9. パートナー": "#E2EFDA"}, "stageLabels": ["0. 未接触", "1. 接点", "2. 認知", "3. 関心", "4. 関係構築", "5. 相談", "6. 初回依頼", "7. 信頼", "8. 優先依頼", "9. パートナー"], "bottlenecks": {"0. 未接触": ["訪問対象の居宅が特定できていない", "初回接触のきっかけ・口実がない", "アポの取り方が分からず訪問に至らない", "担当ケアマネの氏名が把握できていない", "エリア内の優先順位が決まっていない"], "1. 接点": ["一度会っただけで記憶に残っていない", "次の訪問理由がない", "その他大勢の営業に埋もれている", "接触頻度が低い", "名刺交換のみで会話が続かない"], "2. 認知": ["必要性を感じてもらえていない", "既存業者で足りている", "他社との差別化が伝わっていない", "自社の強みを説明できていない", "事例・実績を示せていない"], "3. 関心": ["実務課題（困りごと）を掴めていない", "興味段階で止まり相談に発展しない", "具体的な提案ができていない", "継続的な情報提供ができていない", "利用者の状況を把握できていない"], "4. 関係構築": ["相談してよいテーマが見えていない", "良好だが具体的依頼が来ない", "困った時の連絡ルートが不明確", "きっかけとなる情報提供が不足", "一歩踏み込んだ関係になれていない"], "5. 相談": ["相談止まりで依頼に至らない", "提案がケアプランに反映されない", "決め手（見積・デモ）に欠ける", "対応スピードが遅い", "利用者宅への同行提案ができていない"], "6. 初回依頼": ["一度きりで継続につながらない", "対応品質が伝わっていない", "納品後フォローができていない", "モニタリング報告ができていない", "信頼が定着していない"], "7. 信頼": ["第一想起ではない（他社と併用）", "対応範囲が限定的", "駆け込み・緊急対応ができていない", "一歩踏み込んだ提案が不足", "スピード・柔軟対応が不足"], "8. 優先依頼": ["紹介・情報連携まで広がらない", "個人の信頼にとどまっている", "事業所・チームへ波及していない", "勉強会・多職種連携の提案不足", "紹介依頼を具体的にできていない"], "9. パートナー": ["現状維持で関係が陳腐化", "担当者依存・担当変更リスク", "定期的な価値提供が途絶えがち", "事業所トップとの関係が弱い", "紹介元への還元が不足"]}, "stallDays": 60};
+const SUPA_URL = "https://tfqkxlljxuuofwjqnpdk.supabase.co";
+const SUPA_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRmcWt4bGxqeHV1b2Z3anFucGRrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkyNTczMDcsImV4cCI6MjA5NDgzMzMwN30.MdZMR4CsN9futoYQv0wUcczT8xn8UHfc89Z8e1sXGO8";
+const sb = supabase.createClient(SUPA_URL, SUPA_KEY);
+const FIELDS=["stage","bottleneck","stage_date","last_visit","visits","meetings","consults","referrals","addc","next_stage","action","memo"];
+const NUMS=new Set(["visits","meetings","consults","referrals","addc"]);
+
+let state={roster:[],monthly:{},stallDays:DATA.stallDays};
+let curMonth=DATA.months[0], curTab="monthly";
+let filterArea="",filterStage="",sortKey="no";
+let stTimer;
+
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(stTimer);stTimer=setTimeout(()=>t.classList.remove('show'),1600);}
+function setSync(ok,msg){document.getElementById('savestate').innerHTML=`<span class="dot ${ok?'':'off'}"></span>${msg||(ok?'同期OK '+new Date().toLocaleTimeString('ja-JP'):'通信エラー')}`;}
+
+async function reload(){await loadAll();render();toast('最新データに更新しました');}
+async function loadAll(){
+  try{
+    const [r,m,s]=await Promise.all([
+      sb.from('sm_roster').select('*').order('no'),
+      sb.from('sm_monthly').select('*'),
+      sb.from('sm_settings').select('*').eq('key','stall_days').maybeSingle()
+    ]);
+    if(r.error)throw r.error; if(m.error)throw m.error;
+    state.roster=r.data||[];
+    state.monthly={};
+    (m.data||[]).forEach(row=>{(state.monthly[row.month]=state.monthly[row.month]||{})[row.no]=row;});
+    if(s&&s.data&&s.data.value)state.stallDays=Number(s.data.value)||60;
+    setSync(true);
+  }catch(e){setSync(false,'読み込み失敗: '+(e.message||e));throw e;}
+}
+
+/* NAV */
+const TABS=[["monthly","月次台帳"],["roster","名簿マスター"],["dash","ダッシュボード"],["stages","ステージ定義"],["data","データ"]];
+function renderNav(){document.getElementById('nav').innerHTML=TABS.map(t=>`<button class="${t[0]==curTab?'active':''}" onclick="go('${t[0]}')">${t[1]}</button>`).join('');}
+function go(t){curTab=t;renderNav();render();}
+function render(){renderNav();({monthly:renderMonthly,roster:renderRoster,dash:renderDash,stages:renderStages,data:renderData}[curTab])();}
+
+/* helpers */
+function stageColor(l){return DATA.stageColors[l]||"#fff";}
+function todayISO(){return new Date().toISOString().slice(0,10);}
+function daysBetween(iso){if(!iso)return"";const d=new Date(iso+"T00:00:00"),t=new Date(todayISO()+"T00:00:00");return Math.round((t-d)/86400000);}
+function activeRoster(){return state.roster.filter(r=>r.status!=='削除');}
+function mrec(month,no){return (state.monthly[month]||{})[no]||{};}
+function esc(s){return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+async function saveMonthly(month,no,key,val){
+  const rec=Object.assign({},mrec(month,no));
+  rec.month=month;rec.no=no;
+  if(val===""||val==null){rec[key]=null;}else{rec[key]=NUMS.has(key)?Number(val):val;}
+  (state.monthly[month]=state.monthly[month]||{})[no]=rec;
+  setSync(true,'保存中…');
+  const {error}=await sb.from('sm_monthly').upsert(rec,{onConflict:'month,no'});
+  if(error){setSync(false);toast('保存失敗: '+error.message);}else{setSync(true);}
+}
+async function saveRoster(no,key,val){
+  const r=state.roster.find(x=>x.no==no);if(r)r[key]=val;
+  setSync(true,'保存中…');
+  const {error}=await sb.from('sm_roster').update({[key]:val}).eq('no',no);
+  if(error){setSync(false);toast('保存失敗: '+error.message);}else{setSync(true);}
+}
+async function addRoster(){
+  const mx=Math.max(0,...state.roster.map(r=>r.no));const row={no:mx+1,kyotaku:'',cm:'',area:'',status:'在籍',memo:''};
+  const {error}=await sb.from('sm_roster').insert(row);
+  if(error){toast('追加失敗: '+error.message);return;}
+  state.roster.push(row);render();toast('No.'+(mx+1)+' を追加しました');
+}
+async function delRoster(no){
+  if(!confirm('No.'+no+' を削除します。各月の実績も削除されます。よろしいですか？'))return;
+  const {error}=await sb.from('sm_roster').delete().eq('no',no);
+  if(error){toast('削除失敗: '+error.message);return;}
+  state.roster=state.roster.filter(r=>r.no!=no);DATA.months.forEach(m=>{if(state.monthly[m])delete state.monthly[m][no];});render();toast('削除しました');
+}
+
+/* 月次台帳 */
+function renderMonthly(){
+  let rows=activeRoster();
+  if(filterArea)rows=rows.filter(r=>r.area===filterArea);
+  const md=state.monthly[curMonth]||{};
+  if(filterStage)rows=rows.filter(r=>(md[r.no]||{}).stage===filterStage);
+  rows=rows.slice().sort((a,b)=>{
+    if(sortKey==="area")return (a.area||'').localeCompare(b.area||'','ja')||a.no-b.no;
+    if(sortKey==="kyotaku")return (a.kyotaku||'').localeCompare(b.kyotaku||'','ja')||a.no-b.no;
+    if(sortKey==="stall")return (daysBetween((md[b.no]||{}).stage_date)||-1)-(daysBetween((md[a.no]||{}).stage_date)||-1);
+    return a.no-b.no;});
+  const areas=[...new Set(state.roster.map(r=>r.area).filter(Boolean))];
+  let h=`<div class="bar">
+    <label class="inl">月 <select onchange="curMonth=this.value;render()">${DATA.months.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
+    <label class="inl">エリア <select onchange="filterArea=this.value;render()"><option value="">全て</option>${areas.map(a=>`<option ${a==filterArea?'selected':''}>${a}</option>`).join('')}</select></label>
+    <label class="inl">ステージ <select onchange="filterStage=this.value;render()"><option value="">全て</option>${DATA.stageLabels.map(s=>`<option ${s==filterStage?'selected':''}>${s}</option>`).join('')}</select></label>
+    <label class="inl">並べ替え <select onchange="sortKey=this.value;render()">
+      <option value="no" ${sortKey=='no'?'selected':''}>No.順</option><option value="area" ${sortKey=='area'?'selected':''}>エリア順</option>
+      <option value="kyotaku" ${sortKey=='kyotaku'?'selected':''}>居宅順</option><option value="stall" ${sortKey=='stall'?'selected':''}>停滞日数順</option>
+    </select></label>
+    <span style="flex:1"></span><span class="tag">停滞判定 ${state.stallDays}日以上</span></div>
+  <div class="hint">現在ステージを選ぶとステージ色で塗られ、ボトルネックはステージに連動します。停滞日数はステージ更新日から自動計算し、${state.stallDays}日以上は行が赤くなります。入力は自動でクラウド保存され、他の端末にも反映されます。</div>
+  <div class="tablewrap"><table><thead><tr>
+    <th>No.</th><th class="sticky-col">居宅</th><th>ケアマネ</th><th>エリア</th><th>現在ステージ</th><th>現在のボトルネック</th>
+    <th>ステージ更新日</th><th>最終訪問日</th><th class="num">停滞</th><th class="num">訪問</th><th class="num">面談</th>
+    <th class="num">相談</th><th class="num">紹介</th><th class="num">追加</th><th>次のステージ</th><th>重点行動</th><th>備考</th></tr></thead><tbody>`;
+  rows.forEach(r=>{
+    const rec=md[r.no]||{};const stall=daysBetween(rec.stage_date);const isS=(stall!==""&&stall>=state.stallDays);
+    const col=rec.stage?stageColor(rec.stage):"";const bn=DATA.bottlenecks[rec.stage]||[];
+    h+=`<tr class="${isS?'stall':''}">
+      <td class="num">${r.no}</td><td class="sticky-col">${esc(r.kyotaku)}</td><td>${esc(r.cm)}</td><td>${esc(r.area)}</td>
+      <td style="background:${col}"><select onchange="saveMonthly('${curMonth}',${r.no},'stage',this.value);render()"><option value="">—</option>${DATA.stageLabels.map(s=>`<option ${s==rec.stage?'selected':''}>${s}</option>`).join('')}</select></td>
+      <td><select onchange="saveMonthly('${curMonth}',${r.no},'bottleneck',this.value)"><option value="">—</option>${bn.map(b=>`<option ${b==rec.bottleneck?'selected':''}>${esc(b)}</option>`).join('')}${rec.bottleneck&&!bn.includes(rec.bottleneck)?`<option selected>${esc(rec.bottleneck)}</option>`:''}</select></td>
+      <td><input type="date" value="${rec.stage_date||''}" onchange="saveMonthly('${curMonth}',${r.no},'stage_date',this.value);render()"></td>
+      <td><input type="date" value="${rec.last_visit||''}" onchange="saveMonthly('${curMonth}',${r.no},'last_visit',this.value)"></td>
+      <td class="num">${stall===""?"":stall}</td>
+      <td class="num"><input class="w60" type="number" min="0" value="${rec.visits??''}" onchange="saveMonthly('${curMonth}',${r.no},'visits',this.value)"></td>
+      <td class="num"><input class="w60" type="number" min="0" value="${rec.meetings??''}" onchange="saveMonthly('${curMonth}',${r.no},'meetings',this.value)"></td>
+      <td class="num"><input class="w60" type="number" min="0" value="${rec.consults??''}" onchange="saveMonthly('${curMonth}',${r.no},'consults',this.value)"></td>
+      <td class="num"><input class="w60" type="number" min="0" value="${rec.referrals??''}" onchange="saveMonthly('${curMonth}',${r.no},'referrals',this.value)"></td>
+      <td class="num"><input class="w60" type="number" min="0" value="${rec.addc??''}" onchange="saveMonthly('${curMonth}',${r.no},'addc',this.value)"></td>
+      <td><select onchange="saveMonthly('${curMonth}',${r.no},'next_stage',this.value)"><option value="">—</option>${DATA.stageLabels.map(s=>`<option ${s==rec.next_stage?'selected':''}>${s}</option>`).join('')}</select></td>
+      <td><input style="width:150px" value="${esc(rec.action||'')}" onchange="saveMonthly('${curMonth}',${r.no},'action',this.value)"></td>
+      <td><input style="width:120px" value="${esc(rec.memo||'')}" onchange="saveMonthly('${curMonth}',${r.no},'memo',this.value)"></td></tr>`;
+  });
+  h+=`</tbody></table></div>`;document.getElementById('view').innerHTML=h;
+}
+
+/* 名簿マスター */
+function renderRoster(){
+  let h=`<div class="bar"><button class="btn" onclick="addRoster()">＋ ケアマネを追加</button>
+    <span class="hint" style="margin:0">No.は各月台帳と連動します。No.は変更しないでください。退職・解約は状態を「削除」に。編集はクラウドに自動保存されます。</span></div>
+  <div class="tablewrap"><table><thead><tr><th>No.</th><th>居宅介護支援事業所名</th><th>ケアマネ氏名</th><th>エリア</th><th>状態</th><th>備考</th><th></th></tr></thead><tbody>`;
+  state.roster.slice().sort((a,b)=>a.no-b.no).forEach(r=>{
+    h+=`<tr><td class="num">${r.no}</td>
+      <td><input value="${esc(r.kyotaku)}" onchange="saveRoster(${r.no},'kyotaku',this.value)"></td>
+      <td><input value="${esc(r.cm)}" onchange="saveRoster(${r.no},'cm',this.value)"></td>
+      <td><input style="width:90px" value="${esc(r.area)}" onchange="saveRoster(${r.no},'area',this.value)"></td>
+      <td><select onchange="saveRoster(${r.no},'status',this.value);render()">${['在籍','削除'].map(s=>`<option ${s==r.status?'selected':''}>${s}</option>`).join('')}</select></td>
+      <td><input style="width:160px" value="${esc(r.memo||'')}" onchange="saveRoster(${r.no},'memo',this.value)"></td>
+      <td><button class="btn warn" style="padding:3px 8px" onclick="delRoster(${r.no})">削除</button></td></tr>`;
+  });
+  h+=`</tbody></table></div>`;document.getElementById('view').innerHTML=h;
+}
+
+/* ダッシュボード */
+let charts={};
+function sumField(o,k){if(!o)return 0;return Object.values(o).reduce((a,r)=>a+(Number(r[k])||0),0);}
+function renderDash(){
+  const md=state.monthly;
+  const refByM=DATA.months.map(m=>sumField(md[m],'referrals'));
+  const addByM=DATA.months.map(m=>sumField(md[m],'addc'));
+  const totRef=refByM.reduce((a,b)=>a+b,0),totAdd=addByM.reduce((a,b)=>a+b,0);
+  const worked=new Set();DATA.months.forEach(m=>Object.entries(md[m]||{}).forEach(([no,r])=>{if(r.referrals||r.addc)worked.add(no);}));
+  const cur=md[curMonth]||{};let stall=0;
+  activeRoster().forEach(r=>{const d=daysBetween((cur[r.no]||{}).stage_date);if(d!==""&&d>=state.stallDays)stall++;});
+  const stageCount=DATA.stageLabels.map(s=>activeRoster().filter(r=>(cur[r.no]||{}).stage===s).length);
+  let h=`<div class="kpis" style="margin-bottom:14px">
+    <div class="kpi"><div class="lab">紹介 累計（新規）</div><div class="val">${totRef}</div></div>
+    <div class="kpi"><div class="lab">追加契約 累計</div><div class="val">${totAdd}</div></div>
+    <div class="kpi"><div class="lab">実績のあるケアマネ</div><div class="val">${worked.size}<span style="font-size:13px;color:#7A869A"> / ${activeRoster().length}名</span></div></div>
+    <div class="kpi"><div class="lab">停滞ケアマネ（${curMonth}）</div><div class="val">${stall}</div></div></div>
+  <div class="card"><b>月別 紹介・追加契約の推移</b><canvas id="c1" height="90"></canvas></div>
+  <div class="card"><b>ステージ分布（${curMonth}）</b>
+    <label class="inl" style="float:right">月 <select onchange="curMonth=this.value;renderDash()">${DATA.months.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
+    <canvas id="c2" height="90"></canvas></div>`;
+  document.getElementById('view').innerHTML=h;
+  Object.values(charts).forEach(c=>c&&c.destroy());
+  charts.c1=new Chart(document.getElementById('c1'),{type:'bar',data:{labels:DATA.months,datasets:[
+    {label:'紹介（新規）',data:refByM,backgroundColor:'#4472C4'},{label:'追加契約',data:addByM,backgroundColor:'#70AD47'}]},
+    options:{plugins:{legend:{position:'bottom'}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
+  charts.c2=new Chart(document.getElementById('c2'),{type:'bar',data:{labels:DATA.stageLabels,datasets:[
+    {label:'人数',data:stageCount,backgroundColor:DATA.stageLabels.map(s=>stageColor(s))}]},
+    options:{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
+}
+
+/* ステージ定義 */
+function renderStages(){
+  let h=`<div class="hint">10段階のステージ定義と打ち手（閲覧用）。月次台帳の色・ボトルネック候補はこの定義に連動します。</div><div class="gridcards">`;
+  DATA.stageDefs.forEach(s=>{h+=`<div class="stagecard" style="border-left-color:${s.color}">
+    <h4>${esc(s.label)}<span class="badge">次: ${esc(s.next||'')}</span></h4>
+    <div class="meta"><b>状態</b>：${esc(s.state||'')}<br><b>判定</b>：${esc(s.criteria||'')}<br>
+    <b>主なボトルネック</b>：${esc(s.bottleneck||'')}<br><b>打ち手</b>：${esc(s.action||'')}</div></div>`;});
+  h+=`</div>`;document.getElementById('view').innerHTML=h;
+}
+
+/* データ */
+function renderData(){
+  document.getElementById('view').innerHTML=`<div class="card"><b>エクスポート</b>
+    <div class="hint">現在のクラウドデータをファイルに書き出します。Excelは名簿＋各月シートを含みます。</div>
+    <div class="bar"><button class="btn" onclick="exportExcel()">Excel（.xlsx）で書き出し</button>
+    <button class="btn ghost" onclick="exportCSV()">当月台帳をCSV</button></div></div>
+  <div class="card"><b>このアプリについて</b>
+    <div class="hint">データはクラウド（Supabase）に保存され、PC・スマホなどどの端末からでも同じ最新データを閲覧・編集できます。このURLを共有した全員がアクセスできます。右上「↻ 更新」で最新を取得します。</div></div>`;
+}
+function buildAOA(){
+  const head=["No.","居宅介護支援事業所名","ケアマネ氏名","エリア","現在ステージ","現在のボトルネック","ステージ更新日","最終訪問日","停滞日数","訪問回数","面談回数","相談件数","紹介件数","追加契約件数","次のステージ","今月の重点行動","備考"];
+  const roster=state.roster.slice().sort((a,b)=>a.no-b.no);const sheets={};
+  DATA.months.forEach(m=>{const md=state.monthly[m]||{};const aoa=[head];
+    roster.forEach(r=>{const c=md[r.no]||{};const st=daysBetween(c.stage_date);
+      aoa.push([r.no,r.kyotaku,r.cm,r.area,c.stage||'',c.bottleneck||'',c.stage_date||'',c.last_visit||'',st===''?'':st,c.visits??'',c.meetings??'',c.consults??'',c.referrals??'',c.addc??'',c.next_stage||'',c.action||'',c.memo||'']);});
+    sheets[m]=aoa;});
+  const rA=[["No.","居宅介護支援事業所名","ケアマネ氏名","エリア","状態","備考"]];
+  roster.forEach(r=>rA.push([r.no,r.kyotaku,r.cm,r.area,r.status,r.memo||'']));
+  return {rA,sheets};
+}
+function exportExcel(){const {rA,sheets}=buildAOA();const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rA),"名簿マスター");
+  DATA.months.forEach(m=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(sheets[m]),m));
+  XLSX.writeFile(wb,"福祉用具_営業ステージ管理.xlsx");toast('Excelを書き出しました');}
+function exportCSV(){const {sheets}=buildAOA();const aoa=sheets[curMonth];
+  const csv=aoa.map(r=>r.map(c=>{c=(c==null?'':String(c));return /[",\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c;}).join(',')).join('\r\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(["﻿"+csv],{type:'text/csv'}));a.download=curMonth+"_台帳.csv";a.click();toast('CSVを書き出しました');}
+
+/* init */
+(async()=>{try{await loadAll();}catch(e){}document.getElementById('loading').style.display='none';render();})();
+</script>
+</body>
+</html>
