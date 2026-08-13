@@ -77,8 +77,19 @@ const sb = supabase.createClient(SUPA_URL, SUPA_KEY);
 const FIELDS=["stage","bottleneck","stage_date","last_visit","visits","meetings","consults","referrals","addc","next_stage","action","memo"];
 const NUMS=new Set(["visits","meetings","consults","referrals","addc"]);
 
-let state={roster:[],monthly:{},stallDays:DATA.stallDays};
-let curMonth=DATA.months[0], curTab="monthly";
+/* 直近3か月（当月を含む・毎月自動でずれる） */
+function recentMonths(n){const now=new Date(),out=[];for(let i=n-1;i>=0;i--){out.push(new Date(now.getFullYear(),now.getMonth()-i,1).getMonth()+1+"月");}return out;}
+const MONTHS=recentMonths(3);
+/* ダッシュボード①の指標。countは人数、他はsm_monthlyの列を合計 */
+const METRICS=[
+  {key:"count",label:"ケアマネ人数",unit:"人"},
+  {key:"visits",label:"訪問件数",unit:"件"},
+  {key:"referrals",label:"紹介件数",unit:"件"},
+  {key:"addc",label:"追加契約件数",unit:"件"}
+];
+
+let state={roster:[],monthly:{},stallDays:DATA.stallDays,bottlenecks:{},targets:{}};
+let curMonth=MONTHS[MONTHS.length-1], curTab="monthly";
 let filterArea="",filterStage="",sortKey="no";
 let stTimer;
 
@@ -88,25 +99,32 @@ function setSync(ok,msg){document.getElementById('savestate').innerHTML=`<span c
 async function reload(){await loadAll();render();toast('最新データに更新しました');}
 async function loadAll(){
   try{
-    const [r,m,s]=await Promise.all([
+    const [r,m,s,b,t]=await Promise.all([
       sb.from('sm_roster').select('*').order('no'),
       sb.from('sm_monthly').select('*'),
-      sb.from('sm_settings').select('*').eq('key','stall_days').maybeSingle()
+      sb.from('sm_settings').select('*').eq('key','stall_days').maybeSingle(),
+      sb.from('sm_bottlenecks').select('*').order('stage').order('sort_order'),
+      sb.from('sm_targets').select('*')
     ]);
     if(r.error)throw r.error; if(m.error)throw m.error;
+    if(b.error)throw b.error; if(t.error)throw t.error;
     state.roster=r.data||[];
     state.monthly={};
     (m.data||[]).forEach(row=>{(state.monthly[row.month]=state.monthly[row.month]||{})[row.no]=row;});
+    state.bottlenecks={};
+    (b.data||[]).forEach(row=>{(state.bottlenecks[row.stage]=state.bottlenecks[row.stage]||[]).push(row);});
+    state.targets={};
+    (t.data||[]).forEach(row=>{((state.targets[row.month]=state.targets[row.month]||{})[row.stage]=state.targets[row.month][row.stage]||{})[row.metric]=row.target;});
     if(s&&s.data&&s.data.value)state.stallDays=Number(s.data.value)||60;
     setSync(true);
   }catch(e){setSync(false,'読み込み失敗: '+(e.message||e));throw e;}
 }
 
 /* NAV */
-const TABS=[["monthly","月次台帳"],["roster","名簿マスター"],["dash","ダッシュボード"],["stages","ステージ定義"],["data","データ"]];
+const TABS=[["monthly","月次台帳"],["roster","名簿マスター"],["dash","ダッシュボード"],["bn","ボトルネック管理"],["stages","ステージ定義"],["data","データ"]];
 function renderNav(){document.getElementById('nav').innerHTML=TABS.map(t=>`<button class="${t[0]==curTab?'active':''}" onclick="go('${t[0]}')">${t[1]}</button>`).join('');}
 function go(t){curTab=t;renderNav();render();}
-function render(){renderNav();({monthly:renderMonthly,roster:renderRoster,dash:renderDash,stages:renderStages,data:renderData}[curTab])();}
+function render(){renderNav();({monthly:renderMonthly,roster:renderRoster,dash:renderDash,bn:renderBottlenecks,stages:renderStages,data:renderData}[curTab])();}
 
 /* helpers */
 function stageColor(l){return DATA.stageColors[l]||"#fff";}
@@ -144,6 +162,38 @@ async function delRoster(no){
   state.roster=state.roster.filter(r=>r.no!=no);DATA.months.forEach(m=>{if(state.monthly[m])delete state.monthly[m][no];});render();toast('削除しました');
 }
 
+/* ボトルネックマスタ */
+function bnList(stage){return state.bottlenecks[stage]||[];}
+async function addBottleneck(stage){
+  const list=bnList(stage);const order=Math.max(0,...list.map(b=>b.sort_order||0))+1;
+  const {data,error}=await sb.from('sm_bottlenecks').insert({stage,label:'（新しい候補）',sort_order:order}).select().single();
+  if(error){toast('追加失敗: '+error.message);return;}
+  (state.bottlenecks[stage]=state.bottlenecks[stage]||[]).push(data);render();toast('候補を追加しました');
+}
+async function saveBottleneck(id,stage,label){
+  const b=bnList(stage).find(x=>x.id==id);if(b)b.label=label;
+  setSync(true,'保存中…');
+  const {error}=await sb.from('sm_bottlenecks').update({label}).eq('id',id);
+  if(error){setSync(false);toast('保存失敗: '+error.message);}else{setSync(true);}
+}
+async function delBottleneck(id,stage){
+  const b=bnList(stage).find(x=>x.id==id);
+  if(!confirm('「'+(b?b.label:'')+'」を削除します。よろしいですか？\n※すでに月次台帳で選択済みの記録はそのまま残ります。'))return;
+  const {error}=await sb.from('sm_bottlenecks').delete().eq('id',id);
+  if(error){toast('削除失敗: '+error.message);return;}
+  state.bottlenecks[stage]=bnList(stage).filter(b=>b.id!=id);render();toast('削除しました');
+}
+
+/* 目標値（ダッシュボード①） */
+function getTarget(month,stage,metric){const v=((state.targets[month]||{})[stage]||{})[metric];return (v==null?'':v);}
+async function saveTarget(month,stage,metric,val){
+  const target=(val===''||val==null)?null:Number(val);
+  ((state.targets[month]=state.targets[month]||{})[stage]=state.targets[month][stage]||{})[metric]=target;
+  setSync(true,'保存中…');
+  const {error}=await sb.from('sm_targets').upsert({month,stage,metric,target},{onConflict:'month,stage,metric'});
+  if(error){setSync(false);toast('保存失敗: '+error.message);}else{setSync(true);renderDash();}
+}
+
 /* 月次台帳 */
 function renderMonthly(){
   let rows=activeRoster();
@@ -157,22 +207,22 @@ function renderMonthly(){
     return a.no-b.no;});
   const areas=[...new Set(state.roster.map(r=>r.area).filter(Boolean))];
   let h=`<div class="bar">
-    <label class="inl">月 <select onchange="curMonth=this.value;render()">${DATA.months.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
+    <label class="inl">月 <select onchange="curMonth=this.value;render()">${MONTHS.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
     <label class="inl">エリア <select onchange="filterArea=this.value;render()"><option value="">全て</option>${areas.map(a=>`<option ${a==filterArea?'selected':''}>${a}</option>`).join('')}</select></label>
     <label class="inl">ステージ <select onchange="filterStage=this.value;render()"><option value="">全て</option>${DATA.stageLabels.map(s=>`<option ${s==filterStage?'selected':''}>${s}</option>`).join('')}</select></label>
     <label class="inl">並べ替え <select onchange="sortKey=this.value;render()">
       <option value="no" ${sortKey=='no'?'selected':''}>No.順</option><option value="area" ${sortKey=='area'?'selected':''}>エリア順</option>
       <option value="kyotaku" ${sortKey=='kyotaku'?'selected':''}>居宅順</option><option value="stall" ${sortKey=='stall'?'selected':''}>停滞日数順</option>
     </select></label>
-    <span style="flex:1"></span><span class="tag">停滞判定 ${state.stallDays}日以上</span></div>
-  <div class="hint">現在ステージを選ぶとステージ色で塗られ、ボトルネックはステージに連動します。停滞日数はステージ更新日から自動計算し、${state.stallDays}日以上は行が赤くなります。入力は自動でクラウド保存され、他の端末にも反映されます。</div>
+    <span style="flex:1"></span><span class="tag">直近3か月（${MONTHS.join('・')}）</span><span class="tag">停滞判定 ${state.stallDays}日以上</span></div>
+  <div class="hint">現在ステージを選ぶとステージ色で塗られ、ボトルネックはステージに連動します（候補は「ボトルネック管理」で編集できます）。停滞日数はステージ更新日から自動計算し、${state.stallDays}日以上は行が赤くなります。入力は自動でクラウド保存され、他の端末にも反映されます。</div>
   <div class="tablewrap"><table><thead><tr>
     <th>No.</th><th class="sticky-col">居宅</th><th>ケアマネ</th><th>エリア</th><th>現在ステージ</th><th>現在のボトルネック</th>
     <th>ステージ更新日</th><th>最終訪問日</th><th class="num">停滞</th><th class="num">訪問</th><th class="num">面談</th>
     <th class="num">相談</th><th class="num">紹介</th><th class="num">追加</th><th>次のステージ</th><th>重点行動</th><th>備考</th></tr></thead><tbody>`;
   rows.forEach(r=>{
     const rec=md[r.no]||{};const stall=daysBetween(rec.stage_date);const isS=(stall!==""&&stall>=state.stallDays);
-    const col=rec.stage?stageColor(rec.stage):"";const bn=DATA.bottlenecks[rec.stage]||[];
+    const col=rec.stage?stageColor(rec.stage):"";const bn=bnList(rec.stage).map(b=>b.label);
     h+=`<tr class="${isS?'stall':''}">
       <td class="num">${r.no}</td><td class="sticky-col">${esc(r.kyotaku)}</td><td>${esc(r.cm)}</td><td>${esc(r.area)}</td>
       <td style="background:${col}"><select onchange="saveMonthly('${curMonth}',${r.no},'stage',this.value);render()"><option value="">—</option>${DATA.stageLabels.map(s=>`<option ${s==rec.stage?'selected':''}>${s}</option>`).join('')}</select></td>
@@ -212,32 +262,143 @@ function renderRoster(){
 /* ダッシュボード */
 let charts={};
 function sumField(o,k){if(!o)return 0;return Object.values(o).reduce((a,r)=>a+(Number(r[k])||0),0);}
+/* 指標×月×ステージの実績。stage未入力は「未設定」に集計する */
+const NOSTAGE="（ステージ未設定）";
+function actualBy(month,metric){
+  const md=state.monthly[month]||{};const out={};
+  DATA.stageLabels.concat([NOSTAGE]).forEach(s=>out[s]=0);
+  activeRoster().forEach(r=>{
+    const rec=md[r.no]||{};const s=rec.stage||NOSTAGE;
+    if(out[s]===undefined)out[s]=0;
+    out[s]+=(metric==="count")?1:(Number(rec[metric])||0);
+  });
+  return out;
+}
+function stallCount(month){
+  const md=state.monthly[month]||{};let n=0;
+  activeRoster().forEach(r=>{const d=daysBetween((md[r.no]||{}).stage_date);if(d!==""&&d>=state.stallDays)n++;});
+  return n;
+}
+function stallRows(month){
+  const md=state.monthly[month]||{};const out=[];
+  activeRoster().forEach(r=>{const rec=md[r.no]||{};const d=daysBetween(rec.stage_date);
+    if(d!==""&&d>=state.stallDays)out.push({r,rec,d});});
+  return out.sort((a,b)=>b.d-a.d);
+}
+function pct(n,d){return (d>0)?Math.round(n/d*1000)/10:"";}
+
+function metricTable(mt){
+  const rowsLabels=DATA.stageLabels.concat([NOSTAGE]);
+  const act={},tot={};
+  MONTHS.forEach(m=>{act[m]=actualBy(m,mt.key);tot[m]=rowsLabels.reduce((a,s)=>a+(act[m][s]||0),0);});
+  let h=`<div class="card"><b>◆ ${mt.label}（${mt.unit}）</b>
+   <div class="hint">目標（黄色セル）は手入力。実績・シェア・達成率は自動計算されます。</div>
+   <div class="tablewrap"><table><thead>
+   <tr><th rowspan="2" class="sticky-col">ステージ</th>${MONTHS.map(m=>`<th colspan="4" style="text-align:center">${m}</th>`).join('')}</tr>
+   <tr>${MONTHS.map(()=>`<th class="num">実績</th><th class="num">シェア</th><th class="num">目標</th><th class="num">達成率</th>`).join('')}</tr>
+   </thead><tbody>`;
+  rowsLabels.forEach(s=>{
+    const isNo=(s===NOSTAGE);
+    h+=`<tr><td class="sticky-col" style="background:${isNo?'#f2f4f7':stageColor(s)}">${esc(s)}</td>`;
+    MONTHS.forEach(m=>{
+      const a=act[m][s]||0;const tg=getTarget(m,s,mt.key);
+      const sh=pct(a,tot[m]);const ac=(tg!==''&&Number(tg)>0)?pct(a,Number(tg)):"";
+      h+=`<td class="num">${a}</td><td class="num">${sh===""?"":sh+"%"}</td>
+        <td class="num"><input class="w60" type="number" min="0" style="background:#FFF9DB" value="${tg}" onchange="saveTarget('${m}','${esc(s)}','${mt.key}',this.value)"></td>
+        <td class="num">${ac===""?"":ac+"%"}</td>`;
+    });
+    h+=`</tr>`;
+  });
+  h+=`<tr style="font-weight:700;background:#eef3fb"><td class="sticky-col" style="background:#eef3fb">合計</td>`;
+  MONTHS.forEach(m=>{
+    const tsum=rowsLabels.reduce((a,s)=>{const v=getTarget(m,s,mt.key);return a+(v===''?0:Number(v));},0);
+    const ac=(tsum>0)?pct(tot[m],tsum):"";
+    h+=`<td class="num">${tot[m]}</td><td class="num">100%</td><td class="num">${tsum||''}</td><td class="num">${ac===""?"":ac+"%"}</td>`;
+  });
+  h+=`</tr></tbody></table></div></div>`;
+  return h;
+}
+
 function renderDash(){
   const md=state.monthly;
-  const refByM=DATA.months.map(m=>sumField(md[m],'referrals'));
-  const addByM=DATA.months.map(m=>sumField(md[m],'addc'));
+  const refByM=MONTHS.map(m=>sumField(md[m],'referrals'));
+  const addByM=MONTHS.map(m=>sumField(md[m],'addc'));
+  const visByM=MONTHS.map(m=>sumField(md[m],'visits'));
+  const conByM=MONTHS.map(m=>sumField(md[m],'consults'));
   const totRef=refByM.reduce((a,b)=>a+b,0),totAdd=addByM.reduce((a,b)=>a+b,0);
-  const worked=new Set();DATA.months.forEach(m=>Object.entries(md[m]||{}).forEach(([no,r])=>{if(r.referrals||r.addc)worked.add(no);}));
-  const cur=md[curMonth]||{};let stall=0;
-  activeRoster().forEach(r=>{const d=daysBetween((cur[r.no]||{}).stage_date);if(d!==""&&d>=state.stallDays)stall++;});
-  const stageCount=DATA.stageLabels.map(s=>activeRoster().filter(r=>(cur[r.no]||{}).stage===s).length);
-  let h=`<div class="kpis" style="margin-bottom:14px">
-    <div class="kpi"><div class="lab">紹介 累計（新規）</div><div class="val">${totRef}</div></div>
-    <div class="kpi"><div class="lab">追加契約 累計</div><div class="val">${totAdd}</div></div>
+  const worked=new Set();MONTHS.forEach(m=>Object.entries(md[m]||{}).forEach(([no,r])=>{if(r.referrals||r.addc)worked.add(no);}));
+  const stall=stallCount(curMonth);
+  const stageCount=DATA.stageLabels.map(s=>activeRoster().filter(r=>((md[curMonth]||{})[r.no]||{}).stage===s).length);
+
+  let h=`<div class="bar">
+    <label class="inl">対象月 <select onchange="curMonth=this.value;renderDash()">${MONTHS.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
+    <label class="inl">停滞判定 <input class="w60" type="number" min="1" value="${state.stallDays}" onchange="saveStallDays(this.value)"> 日以上</label>
+    <span style="flex:1"></span><span class="tag">直近3か月：${MONTHS.join('・')}</span></div>
+
+  <div class="kpis" style="margin-bottom:14px">
+    <div class="kpi"><div class="lab">紹介 合計（直近3か月）</div><div class="val">${totRef}</div></div>
+    <div class="kpi"><div class="lab">追加契約 合計（直近3か月）</div><div class="val">${totAdd}</div></div>
     <div class="kpi"><div class="lab">実績のあるケアマネ</div><div class="val">${worked.size}<span style="font-size:13px;color:#7A869A"> / ${activeRoster().length}名</span></div></div>
     <div class="kpi"><div class="lab">停滞ケアマネ（${curMonth}）</div><div class="val">${stall}</div></div></div>
+
+  <div class="card"><b>② 月別 実績サマリー（ステージ不問・全件集計）</b>
+    <div class="hint">ステージ入力の有無に関係なく、各月の全件を合計しています。</div>
+    <div class="tablewrap"><table><thead><tr><th class="sticky-col">指標</th>${MONTHS.map(m=>`<th class="num">${m}</th>`).join('')}<th class="num">合計</th></tr></thead><tbody>
+    ${[["紹介件数（新規）",refByM],["追加契約件数（追加）",addByM],["訪問件数",visByM],["相談件数",conByM]].map(([nm,arr])=>
+      `<tr><td class="sticky-col">${nm}</td>${arr.map(v=>`<td class="num">${v}</td>`).join('')}<td class="num" style="font-weight:700">${arr.reduce((a,b)=>a+b,0)}</td></tr>`).join('')}
+    </tbody></table></div></div>
+
   <div class="card"><b>月別 紹介・追加契約の推移</b><canvas id="c1" height="90"></canvas></div>
-  <div class="card"><b>ステージ分布（${curMonth}）</b>
-    <label class="inl" style="float:right">月 <select onchange="curMonth=this.value;renderDash()">${DATA.months.map(m=>`<option ${m==curMonth?'selected':''}>${m}</option>`).join('')}</select></label>
-    <canvas id="c2" height="90"></canvas></div>`;
+  <div class="card"><b>ステージ分布（${curMonth}）</b><canvas id="c2" height="90"></canvas></div>
+
+  <h3 style="margin:18px 0 8px;font-size:15px;color:#1F4E79">① ステージ別集計（直近3か月・各月＝実績／シェア／目標／達成率）</h3>
+  ${METRICS.map(metricTable).join('')}
+
+  <div class="card"><b>③ 停滞ケアマネ（${curMonth}・ステージ更新から${state.stallDays}日以上）</b>
+    <div class="hint">停滞日数の大きい順です。優先的に対応してください。</div>`;
+  const sr=stallRows(curMonth);
+  if(!sr.length){h+=`<div class="hint">該当なし（ステージ更新日が未入力の場合は判定できません）。</div>`;}
+  else{
+    h+=`<div class="tablewrap"><table><thead><tr><th class="num">No.</th><th>居宅</th><th>ケアマネ</th><th>エリア</th><th>現在ステージ</th><th class="num">停滞日数</th><th>ボトルネック</th></tr></thead><tbody>`;
+    sr.forEach(({r,rec,d})=>{h+=`<tr class="stall"><td class="num">${r.no}</td><td>${esc(r.kyotaku)}</td><td>${esc(r.cm)}</td><td>${esc(r.area)}</td><td>${esc(rec.stage||'')}</td><td class="num">${d}</td><td>${esc(rec.bottleneck||'')}</td></tr>`;});
+    h+=`</tbody></table></div>`;
+  }
+  h+=`</div>`;
+
   document.getElementById('view').innerHTML=h;
   Object.values(charts).forEach(c=>c&&c.destroy());
-  charts.c1=new Chart(document.getElementById('c1'),{type:'bar',data:{labels:DATA.months,datasets:[
+  charts.c1=new Chart(document.getElementById('c1'),{type:'bar',data:{labels:MONTHS,datasets:[
     {label:'紹介（新規）',data:refByM,backgroundColor:'#4472C4'},{label:'追加契約',data:addByM,backgroundColor:'#70AD47'}]},
     options:{plugins:{legend:{position:'bottom'}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
   charts.c2=new Chart(document.getElementById('c2'),{type:'bar',data:{labels:DATA.stageLabels,datasets:[
     {label:'人数',data:stageCount,backgroundColor:DATA.stageLabels.map(s=>stageColor(s))}]},
     options:{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
+}
+
+async function saveStallDays(val){
+  const n=Number(val)||60;state.stallDays=n;
+  setSync(true,'保存中…');
+  const {error}=await sb.from('sm_settings').upsert({key:'stall_days',value:String(n)},{onConflict:'key'});
+  if(error){setSync(false);toast('保存失敗: '+error.message);}else{setSync(true);renderDash();}
+}
+
+/* ボトルネック管理 */
+function renderBottlenecks(){
+  let h=`<div class="hint">月次台帳「現在のボトルネック」のプルダウンに出る候補です。ステージごとに自由に追加・修正・削除できます。文字を書き換えると自動保存されます。件数の上限はありません。</div>
+  <div class="gridcards">`;
+  DATA.stageLabels.forEach(s=>{
+    const list=bnList(s);
+    h+=`<div class="stagecard" style="border-left-color:${stageColor(s)}">
+      <h4>${esc(s)}<span class="badge">${list.length}件</span></h4>`;
+    if(!list.length)h+=`<div class="hint" style="margin:6px 0">候補がありません。下のボタンで追加してください。</div>`;
+    list.forEach(b=>{
+      h+=`<div style="display:flex;gap:6px;align-items:center;margin:4px 0">
+        <input style="flex:1" value="${esc(b.label)}" onchange="saveBottleneck(${b.id},'${esc(s)}',this.value)">
+        <button class="btn warn" style="padding:3px 8px" onclick="delBottleneck(${b.id},'${esc(s)}')">削除</button></div>`;
+    });
+    h+=`<div style="margin-top:8px"><button class="btn" onclick="addBottleneck('${esc(s)}')">＋ 候補を追加</button></div></div>`;
+  });
+  h+=`</div>`;document.getElementById('view').innerHTML=h;
 }
 
 /* ステージ定義 */
@@ -259,10 +420,16 @@ function renderData(){
   <div class="card"><b>このアプリについて</b>
     <div class="hint">データはクラウド（Supabase）に保存され、PC・スマホなどどの端末からでも同じ最新データを閲覧・編集できます。このURLを共有した全員がアクセスできます。右上「↻ 更新」で最新を取得します。</div></div>`;
 }
+/* 書き出す月：実績が1件でもある月＋直近3か月（過去データを失わないため） */
+function exportMonths(){
+  const has=DATA.months.filter(m=>Object.keys(state.monthly[m]||{}).length>0);
+  const set=new Set(has.concat(MONTHS));
+  return DATA.months.filter(m=>set.has(m));
+}
 function buildAOA(){
   const head=["No.","居宅介護支援事業所名","ケアマネ氏名","エリア","現在ステージ","現在のボトルネック","ステージ更新日","最終訪問日","停滞日数","訪問回数","面談回数","相談件数","紹介件数","追加契約件数","次のステージ","今月の重点行動","備考"];
   const roster=state.roster.slice().sort((a,b)=>a.no-b.no);const sheets={};
-  DATA.months.forEach(m=>{const md=state.monthly[m]||{};const aoa=[head];
+  exportMonths().forEach(m=>{const md=state.monthly[m]||{};const aoa=[head];
     roster.forEach(r=>{const c=md[r.no]||{};const st=daysBetween(c.stage_date);
       aoa.push([r.no,r.kyotaku,r.cm,r.area,c.stage||'',c.bottleneck||'',c.stage_date||'',c.last_visit||'',st===''?'':st,c.visits??'',c.meetings??'',c.consults??'',c.referrals??'',c.addc??'',c.next_stage||'',c.action||'',c.memo||'']);});
     sheets[m]=aoa;});
@@ -272,7 +439,7 @@ function buildAOA(){
 }
 function exportExcel(){const {rA,sheets}=buildAOA();const wb=XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rA),"名簿マスター");
-  DATA.months.forEach(m=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(sheets[m]),m));
+  exportMonths().forEach(m=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(sheets[m]),m));
   XLSX.writeFile(wb,"福祉用具_営業ステージ管理.xlsx");toast('Excelを書き出しました');}
 function exportCSV(){const {sheets}=buildAOA();const aoa=sheets[curMonth];
   const csv=aoa.map(r=>r.map(c=>{c=(c==null?'':String(c));return /[",\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c;}).join(',')).join('\r\n');
